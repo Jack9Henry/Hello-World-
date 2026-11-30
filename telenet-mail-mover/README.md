@@ -37,6 +37,8 @@ the same name on the new mailbox.
 ## Safety
 
 - Matching is on the exact From address or exact domain, not a loose partial match.
+- Mails you (the source address) sent To/Cc/Bcc a listed sender move too, so both sides
+  of the conversation end up on the target (in Sent, same folder name).
 - `copy` skips mails already on the target (by Message-ID), so you can rerun it.
 - `delete` only deletes mails whose Message-ID is found on the target. Mails
   without a Message-ID are never deleted.

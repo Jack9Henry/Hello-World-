@@ -205,6 +205,7 @@ class Mail:
     date: str
     subject: str
     size: int
+    recipients: tuple = ()
 
 
 def fetch_headers(conn, folder: str, uids: list[bytes]) -> list[Mail]:
@@ -212,7 +213,7 @@ def fetch_headers(conn, folder: str, uids: list[bytes]) -> list[Mail]:
     out = []
     for part in chunks(uids, BATCH):
         typ, data = conn.uid("FETCH", b",".join(part),
-                             "(RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID DATE SUBJECT)])")
+                             "(RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC BCC MESSAGE-ID DATE SUBJECT)])")
         if typ != "OK":
             raise RuntimeError(f"FETCH failed: {data}")
         for item in data:
@@ -223,8 +224,10 @@ def fetch_headers(conn, folder: str, uids: list[bytes]) -> list[Mail]:
             size = int(re.search(rb"RFC822\.SIZE (\d+)", meta).group(1))
             msg = message_from_bytes(raw, policy=policy.compat32)
             addrs = [a.lower() for _, a in getaddresses(msg.get_all("From", []))]
+            rcpt = tuple(a.lower() for _, a in getaddresses(
+                msg.get_all("To", []) + msg.get_all("Cc", []) + msg.get_all("Bcc", [])) if a)
             out.append(Mail(folder, uid, addrs[0] if addrs else "", (msg.get("Message-ID") or "").strip(),
-                            str(msg.get("Date", "")), decode(msg.get("Subject", "")), size))
+                            str(msg.get("Date", "")), decode(msg.get("Subject", "")), size, rcpt))
     return out
 
 
@@ -284,9 +287,15 @@ def matching_mails(conn, src: Account, senders: list[str]) -> list[Mail]:
     for folder in source_folders(conn, src):
         select(conn, folder, readonly=True)
         for s in senders:
-            uids = uid_search(conn, "FROM", quote(s.lstrip("@")))
-            for m in fetch_headers(conn, folder, uids):
-                if sender_matches(m.sender, s):  # IMAP FROM is a loose substring match
+            term = quote(s.lstrip("@"))
+            # mails FROM the sender
+            uids = uid_search(conn, "FROM", term)
+            # and mails YOU sent TO / CC / BCC the sender, so both sides of the conversation move
+            uids += uid_search(conn, "FROM", quote(src.user), "OR", "OR", "TO", term, "CC", term, "BCC", term)
+            for m in fetch_headers(conn, folder, sorted(set(uids), key=int)):
+                # IMAP search is a loose substring match; check exactly on our side
+                if sender_matches(m.sender, s) or (
+                        m.sender == src.user.lower() and any(sender_matches(r, s) for r in m.recipients)):
                     found[(folder, m.uid)] = m
     return sorted(found.values(), key=lambda m: (m.folder, int(m.uid)))
 
@@ -304,12 +313,12 @@ def open_log(command: str):
     path = HERE / "logs" / f"{dt.datetime.now():%Y%m%d-%H%M%S}-{command}.csv"
     f = open(path, "w", newline="", encoding="utf-8-sig")  # utf-8-sig opens cleanly in Excel
     w = csv.writer(f, delimiter=";")
-    w.writerow(["result", "folder", "uid", "sender", "date", "subject", "size_bytes", "message_id"])
+    w.writerow(["result", "folder", "uid", "sender", "recipients", "date", "subject", "size_bytes", "message_id"])
     return f, w, path
 
 
 def log(w, result, m: Mail):
-    w.writerow([result, m.folder, m.uid.decode(), m.sender, m.date, m.subject, m.size, m.message_id])
+    w.writerow([result, m.folder, m.uid.decode(), m.sender, ", ".join(m.recipients), m.date, m.subject, m.size, m.message_id])
 
 
 def human(n: int) -> str:
@@ -340,7 +349,10 @@ def cmd_list(src, tgt, senders):
     by_sender, by_folder = {}, {}
     for m in mails:
         log(w, "would-copy", m)
-        entry = next((x for x in senders if sender_matches(m.sender, x)), m.sender)
+        entry = next((x for x in senders if sender_matches(m.sender, x)), None)
+        if entry is None:
+            entry = next((f"{x} (sent by you)" for x in senders
+                          if any(sender_matches(r, x) for r in m.recipients)), m.sender)
         for d, k in ((by_sender, entry), (by_folder, m.folder)):
             c, sz = d.get(k, (0, 0))
             d[k] = (c + 1, sz + m.size)
