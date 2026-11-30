@@ -41,7 +41,7 @@ the same name on the new mailbox.
   of the conversation end up on the target (in Sent, same folder name).
 - `copy` skips mails already on the target (by Message-ID), so you can rerun it.
 - `delete` only deletes mails whose Message-ID is found on the target. Mails
-  without a Message-ID are never deleted.
+  without a Message-ID are matched by sender + Date header + subject instead.
 - Each run writes a CSV log (semicolon separated, opens in Excel) in `logs/`.
 
 ## Automatic weekly sync (Windows Task Scheduler)

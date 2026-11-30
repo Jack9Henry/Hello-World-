@@ -11,6 +11,7 @@ Commands (run them in this order):
     python mailmover.py save-passwords
                                  Save both passwords in Windows Credential Manager
                                  (needed for automatic runs; pip install keyring first).
+    python mailmover.py dedupe   Remove exact duplicate copies on the target mailbox (asks YES).
     python mailmover.py delete   Delete originals that are verified on the target.
                                  Asks you to type YES first.
 
@@ -300,10 +301,32 @@ def matching_mails(conn, src: Account, senders: list[str]) -> list[Mail]:
     return sorted(found.values(), key=lambda m: (m.folder, int(m.uid)))
 
 
-def target_has(conn, message_id: str) -> bool:
-    if not message_id:
+def fingerprint(m: Mail) -> tuple:
+    """Identity of a mail when its Message-ID can't be used: sender + exact Date header + subject."""
+    return (m.sender, " ".join(m.date.split()), " ".join(m.subject.split()))
+
+
+def _imap_date(d: dt.date) -> str:
+    return f"{d.day}-{['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][d.month - 1]}-{d.year}"
+
+
+def target_has(conn, m: Mail, folder: str = "") -> bool:
+    """Is this mail already in the selected target folder?
+    First by Message-ID; if that finds nothing (missing or oddly formatted ID),
+    by sender + Date header + subject among mails sent around the same day."""
+    if m.message_id and uid_search(conn, "HEADER", "Message-ID", quote(m.message_id)):
+        return True
+    from email.utils import parsedate_to_datetime
+    try:
+        day = parsedate_to_datetime(m.date).date()
+    except Exception:
         return False
-    return bool(uid_search(conn, "HEADER", "Message-ID", quote(message_id)))
+    crit = ["SENTSINCE", _imap_date(day - dt.timedelta(days=1)),
+            "SENTBEFORE", _imap_date(day + dt.timedelta(days=2))]
+    if m.sender:
+        crit = ["FROM", quote(m.sender)] + crit
+    uids = uid_search(conn, *crit)
+    return any(fingerprint(c) == fingerprint(m) for c in fetch_headers(conn, folder, uids))
 
 
 # --------------------------------------------------------------------------- logging
@@ -369,7 +392,7 @@ def cmd_list(src, tgt, senders):
         print(f"  {k:45} {c:6} mails  {human(sz):>10}")
     no_id = sum(1 for m in mails if not m.message_id)
     if no_id:
-        print(f"\nNote: {no_id} mails have no Message-ID; they can be copied but will never be auto-deleted.")
+        print(f"\nNote: {no_id} mails have no Message-ID; they are matched by sender + date + subject instead.")
     print(f"\nEvery mail is listed in: {path}")
 
 
@@ -380,7 +403,7 @@ def copy_one(s, t, m: Mail, tf: str) -> str:
     """Copy one mail. Returns the log result. Raises DROPPED errors to the caller."""
     ensure_folder(t, tf)
     select(t, tf, readonly=True)  # (re)select so newly added mails are searchable
-    if target_has(t, m.message_id):
+    if target_has(t, m, tf):
         return "already-on-target"
     select(s, m.folder, readonly=True)
     typ, data = s.uid("FETCH", m.uid, "(FLAGS INTERNALDATE BODY.PEEK[])")
@@ -451,12 +474,12 @@ def verified(src, tgt, senders, command):
         if tf != current:
             typ, _ = t.select(quote(tf), readonly=True)
             current = tf if typ == "OK" else None
-        if current and target_has(t, m.message_id):
+        if current and target_has(t, m, current):
             ok.append(m)
             log(w, "verified", m)
         else:
             missing.append(m)
-            log(w, "NOT-on-target" if m.message_id else "no-message-id", m)
+            log(w, "NOT-on-target", m)
     f.close()
     t.logout()
     return s, ok, missing, path
@@ -468,7 +491,7 @@ def cmd_verify(src, tgt, senders):
     print(f"\nVerified on target: {len(ok)} ({human(sum(m.size for m in ok))}). Not verified: {len(missing)}.")
     print(f"Details: {path}")
     if missing:
-        print("Run 'copy' again for the missing ones. Mails without Message-ID are never deleted.")
+        print("Run 'copy' again for the missing ones. Mails not verified are never deleted.")
 
 
 def cmd_delete(src, tgt, senders):
@@ -614,7 +637,46 @@ def cmd_save_passwords(src, tgt, senders):
         print(f"  Saved in Windows Credential Manager as '{KEYRING_SERVICE}' / {acc.user}.")
 
 
-COMMANDS = {"test": cmd_test, "save-passwords": cmd_save_passwords, "top": cmd_top, "sync": cmd_sync, "list": cmd_list, "copy": cmd_copy, "verify": cmd_verify, "delete": cmd_delete}
+def cmd_dedupe(src, tgt, senders):
+    """Remove exact duplicate copies on the TARGET mailbox (keeps the oldest copy). Asks YES."""
+    t = connect(tgt)
+    dupes = {}
+    for folder in all_folders(t):
+        select(t, folder, readonly=True)
+        seen = {}
+        for m in fetch_headers(t, folder, uid_search(t, "ALL")):
+            key = (m.message_id, fingerprint(m), m.size)
+            if key in seen:
+                dupes.setdefault(folder, []).append(m)
+            else:
+                seen[key] = m
+    total = sum(len(v) for v in dupes.values())
+    f, w, path = open_log("dedupe")
+    for ms in dupes.values():
+        for m in ms:
+            log(w, "duplicate", m)
+    f.close()
+    print(f"\n{total} duplicate copies found on {tgt.user} (the first copy of each mail is kept).")
+    for folder, ms in dupes.items():
+        print(f"  {folder}: {len(ms)}")
+    print(f"Details: {path}")
+    if not total or UNATTENDED:
+        safe_logout(t)
+        return
+    if input(f"Type YES to delete these {total} extra copies from {tgt.user}: ").strip() != "YES":
+        print("Cancelled. Nothing deleted.")
+        safe_logout(t)
+        return
+    for folder, ms in dupes.items():
+        select(t, folder, readonly=False)
+        for part in chunks([m.uid for m in ms], BATCH):
+            t.uid("STORE", b",".join(part), "+FLAGS.SILENT", r"(\Deleted)")
+        t.expunge()
+        print(f"  {folder}: removed {len(ms)}")
+    safe_logout(t)
+
+
+COMMANDS = {"test": cmd_test, "dedupe": cmd_dedupe, "save-passwords": cmd_save_passwords, "top": cmd_top, "sync": cmd_sync, "list": cmd_list, "copy": cmd_copy, "verify": cmd_verify, "delete": cmd_delete}
 
 
 def main():
@@ -628,7 +690,7 @@ def main():
     src, tgt, senders = load_config(Path(a.config))
     if a.sender:
         senders = [x.strip().lower() for x in a.sender]
-    if a.command not in ("test", "top", "save-passwords") and not senders:
+    if a.command not in ("test", "top", "save-passwords", "dedupe") and not senders:
         sys.exit("No sender addresses given (config.ini [senders] or --sender).")
     global UNATTENDED
     UNATTENDED = a.yes
