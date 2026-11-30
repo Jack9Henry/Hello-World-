@@ -62,7 +62,11 @@ def load_config(path: Path):
 # --------------------------------------------------------------------------- imap helpers
 
 def connect(acc: Account) -> imaplib.IMAP4_SSL:
-    pw = getpass.getpass(f"Password for {acc.user} ({acc.name}) - typing stays invisible: ")
+    print(f"Password for {acc.user} ({acc.name}):")
+    print("  Copy it in Proton Pass, then just press Enter here to read it from the clipboard,")
+    pw = getpass.getpass("  or type/paste it (invisible) and press Enter: ")
+    if not pw:
+        pw = read_clipboard()
     bad = [c for c in pw if ord(c) < 32]
     pw = "".join(c for c in pw if ord(c) >= 32).strip()
     print(f"  Received a password of {len(pw)} characters.")
@@ -78,6 +82,20 @@ def connect(acc: Account) -> imaplib.IMAP4_SSL:
         sys.exit(f"Login failed for {acc.user}. Server said: {e}")
     print(f"  {acc.user}: login OK.")
     return conn
+
+
+def read_clipboard() -> str:
+    """Read text from the clipboard using tkinter (part of standard Python on Windows)."""
+    try:
+        import tkinter
+        root = tkinter.Tk()
+        root.withdraw()
+        text = root.clipboard_get()
+        root.destroy()
+        print("  Read the password from the clipboard.")
+        return text
+    except Exception as e:
+        sys.exit(f"Could not read the clipboard: {e}")
 
 
 def quote(folder: str) -> str:
