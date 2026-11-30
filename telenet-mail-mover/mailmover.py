@@ -72,10 +72,16 @@ def connect(acc: Account) -> imaplib.IMAP4_SSL:
     print(f"  Received a password of {len(pw)} characters.")
     if bad:
         print(f"  Note: removed {len(bad)} control character(s); the paste did not arrive cleanly.")
-    try:
-        conn = imaplib.IMAP4_SSL(acc.host, acc.port, timeout=30)
-    except OSError as e:
-        sys.exit(f"Cannot reach {acc.host}:{acc.port}: {e}")
+    import time
+    for attempt in range(1, 4):
+        try:
+            conn = imaplib.IMAP4_SSL(acc.host, acc.port, timeout=30)
+            break
+        except OSError as e:
+            if attempt == 3:
+                sys.exit(f"Cannot reach {acc.host}:{acc.port} after 3 tries: {e}")
+            print(f"  Cannot reach {acc.host} ({e}); retrying in 5 seconds...")
+            time.sleep(5)
     try:
         conn.login(acc.user, pw)
     except imaplib.IMAP4.error as e:
