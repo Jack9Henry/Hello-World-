@@ -6,6 +6,8 @@ Commands (run them in this order):
     python mailmover.py list     Dry run: show what would be copied. Changes nothing.
     python mailmover.py copy     Copy matching mails to the target mailbox.
     python mailmover.py verify   Check every matching mail exists on the target.
+    python mailmover.py sync     copy + verify + delete (asks YES) for all senders in config.ini.
+                                 Use it now and then to move newly arrived mails.
     python mailmover.py delete   Delete originals that are verified on the target.
                                  Asks you to type YES first.
 
@@ -309,7 +311,8 @@ def cmd_list(src, tgt, senders):
     by_sender, by_folder = {}, {}
     for m in mails:
         log(w, "would-copy", m)
-        for d, k in ((by_sender, m.sender), (by_folder, m.folder)):
+        entry = next((x for x in senders if sender_matches(m.sender, x)), m.sender)
+        for d, k in ((by_sender, entry), (by_folder, m.folder)):
             c, sz = d.get(k, (0, 0))
             d[k] = (c + 1, sz + m.size)
     f.close()
@@ -317,7 +320,7 @@ def cmd_list(src, tgt, senders):
     print(f"\nDry run on {src.user}, {where}. Nothing was changed.")
     print(f"Looking for: {', '.join(senders)}")
     print(f"\nTotal: {len(mails)} mails, {human(sum(m.size for m in mails))}")
-    print("\nBy sender address:")
+    print("\nBy entry in your sender list:")
     for k, (c, sz) in sorted(by_sender.items(), key=lambda x: -x[1][0]):
         print(f"  {k:45} {c:6} mails  {human(sz):>10}")
     print("\nBy folder:")
@@ -546,7 +549,13 @@ def cmd_top(src, tgt, senders, limit=40):
     print(f"\nFull list (every address and domain, opens in Excel): {path}")
 
 
-COMMANDS = {"test": cmd_test, "top": cmd_top, "list": cmd_list, "copy": cmd_copy, "verify": cmd_verify, "delete": cmd_delete}
+def cmd_sync(src, tgt, senders):
+    """copy + verify + delete in one go, for every sender in config.ini. Run it now and then."""
+    cmd_copy(src, tgt, senders)
+    cmd_delete(src, tgt, senders)  # verifies again and asks YES before deleting
+
+
+COMMANDS = {"test": cmd_test, "top": cmd_top, "sync": cmd_sync, "list": cmd_list, "copy": cmd_copy, "verify": cmd_verify, "delete": cmd_delete}
 
 
 def main():

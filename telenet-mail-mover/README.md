@@ -24,6 +24,7 @@ python mailmover.py list      # dry run: count and size per sender, changes noth
 python mailmover.py copy      # copy to the new mailbox (originals untouched)
 python mailmover.py verify    # check every mail is on the new mailbox
 python mailmover.py delete    # delete verified originals, after you type YES
+python mailmover.py sync      # copy + verify + delete for the whole list; run it now and then
 ```
 
 Use `--sender service@paypal.be` to handle one address without editing the config,
