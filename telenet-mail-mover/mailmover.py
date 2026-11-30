@@ -62,12 +62,21 @@ def load_config(path: Path):
 # --------------------------------------------------------------------------- imap helpers
 
 def connect(acc: Account) -> imaplib.IMAP4_SSL:
-    pw = getpass.getpass(f"Password for {acc.user} ({acc.name}): ")
-    conn = imaplib.IMAP4_SSL(acc.host, acc.port)
+    pw = getpass.getpass(f"Password for {acc.user} ({acc.name}) - typing stays invisible: ")
+    bad = [c for c in pw if ord(c) < 32]
+    pw = "".join(c for c in pw if ord(c) >= 32).strip()
+    print(f"  Received a password of {len(pw)} characters.")
+    if bad:
+        print(f"  Note: removed {len(bad)} control character(s); the paste did not arrive cleanly.")
+    try:
+        conn = imaplib.IMAP4_SSL(acc.host, acc.port, timeout=30)
+    except OSError as e:
+        sys.exit(f"Cannot reach {acc.host}:{acc.port}: {e}")
     try:
         conn.login(acc.user, pw)
     except imaplib.IMAP4.error as e:
-        sys.exit(f"Login failed for {acc.user}: {e}")
+        sys.exit(f"Login failed for {acc.user}. Server said: {e}")
+    print(f"  {acc.user}: login OK.")
     return conn
 
 
