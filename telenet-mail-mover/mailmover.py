@@ -137,6 +137,7 @@ def chunks(seq, n):
 
 @dataclass
 class Mail:
+    folder: str
     uid: bytes
     sender: str
     message_id: str
@@ -145,7 +146,7 @@ class Mail:
     size: int
 
 
-def fetch_headers(conn, uids: list[bytes]) -> list[Mail]:
+def fetch_headers(conn, folder: str, uids: list[bytes]) -> list[Mail]:
     """Fetch From/Message-ID/Date/Subject and size for the given UIDs."""
     out = []
     for part in chunks(uids, BATCH):
@@ -161,7 +162,7 @@ def fetch_headers(conn, uids: list[bytes]) -> list[Mail]:
             size = int(re.search(rb"RFC822\.SIZE (\d+)", meta).group(1))
             msg = message_from_bytes(raw, policy=policy.compat32)
             addrs = [a.lower() for _, a in getaddresses(msg.get_all("From", []))]
-            out.append(Mail(uid, addrs[0] if addrs else "", (msg.get("Message-ID") or "").strip(),
+            out.append(Mail(folder, uid, addrs[0] if addrs else "", (msg.get("Message-ID") or "").strip(),
                             str(msg.get("Date", "")), decode(msg.get("Subject", "")), size))
     return out
 
@@ -174,16 +175,59 @@ def decode(value: str) -> str:
         return str(value)
 
 
-def matching_mails(conn, folder: str, senders: list[str]) -> list[Mail]:
-    """Server-side search by FROM, then exact address check on our side."""
-    select(conn, folder, readonly=True)
-    found: dict[bytes, Mail] = {}
-    for s in senders:
-        uids = uid_search(conn, "FROM", quote(s))
-        for m in fetch_headers(conn, uids):
-            if m.sender == s:  # IMAP FROM is a substring match; keep exact matches only
-                found[m.uid] = m
-    return sorted(found.values(), key=lambda m: int(m.uid))
+def sender_matches(address: str, wanted: str) -> bool:
+    """'name@bol.com' matches exactly; 'bol.com' or '@bol.com' matches the domain and its subdomains."""
+    wanted = wanted.lstrip("@") if wanted.startswith("@") else wanted
+    if "@" in wanted:
+        return address == wanted
+    domain = address.rpartition("@")[2]
+    return domain == wanted or domain.endswith("." + wanted)
+
+
+SKIP_FLAGS = {b"\\noselect", b"\\trash", b"\\junk", b"\\drafts"}
+SKIP_NAMES = {"trash", "junk", "drafts", "spam"}
+
+
+def all_folders(conn) -> list[str]:
+    """Every selectable folder except Trash, Junk and Drafts."""
+    typ, data = conn.list()
+    out = []
+    for line in data or []:
+        if not line:
+            continue
+        m = re.match(rb'\((?P<flags>[^)]*)\) (?:"[^"]*"|NIL) (?P<name>.+)$', line)
+        if not m:
+            continue
+        flags = {f.lower() for f in m.group("flags").split()}
+        name = m.group("name").decode()
+        if name.startswith('"') and name.endswith('"'):
+            name = name[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        if flags & SKIP_FLAGS or name.lower() in SKIP_NAMES:
+            continue
+        out.append(name)
+    return out
+
+
+def source_folders(conn, src: Account) -> list[str]:
+    return all_folders(conn) if src.folder.strip() == "*" else [src.folder]
+
+
+def target_folder(tgt: Account, source_folder: str) -> str:
+    """SAME keeps the source folder name on the target; anything else is one fixed folder."""
+    return source_folder if tgt.folder.strip().upper() == "SAME" else tgt.folder
+
+
+def matching_mails(conn, src: Account, senders: list[str]) -> list[Mail]:
+    """Server-side search by FROM, then an exact address/domain check on our side."""
+    found: dict[tuple, Mail] = {}
+    for folder in source_folders(conn, src):
+        select(conn, folder, readonly=True)
+        for s in senders:
+            uids = uid_search(conn, "FROM", quote(s.lstrip("@")))
+            for m in fetch_headers(conn, folder, uids):
+                if sender_matches(m.sender, s):  # IMAP FROM is a loose substring match
+                    found[(folder, m.uid)] = m
+    return sorted(found.values(), key=lambda m: (m.folder, int(m.uid)))
 
 
 def target_has(conn, message_id: str) -> bool:
@@ -199,12 +243,12 @@ def open_log(command: str):
     path = HERE / "logs" / f"{dt.datetime.now():%Y%m%d-%H%M%S}-{command}.csv"
     f = open(path, "w", newline="", encoding="utf-8-sig")  # utf-8-sig opens cleanly in Excel
     w = csv.writer(f, delimiter=";")
-    w.writerow(["result", "uid", "sender", "date", "subject", "size_bytes", "message_id"])
+    w.writerow(["result", "folder", "uid", "sender", "date", "subject", "size_bytes", "message_id"])
     return f, w, path
 
 
 def log(w, result, m: Mail):
-    w.writerow([result, m.uid.decode(), m.sender, m.date, m.subject, m.size, m.message_id])
+    w.writerow([result, m.folder, m.uid.decode(), m.sender, m.date, m.subject, m.size, m.message_id])
 
 
 def human(n: int) -> str:
@@ -229,38 +273,52 @@ def cmd_test(src, tgt, senders):
 
 def cmd_list(src, tgt, senders):
     conn = connect(src)
-    mails = matching_mails(conn, src.folder, senders)
+    mails = matching_mails(conn, src, senders)
     conn.logout()
     f, w, path = open_log("list")
-    per = {}
+    by_sender, by_folder = {}, {}
     for m in mails:
         log(w, "would-copy", m)
-        c, s = per.get(m.sender, (0, 0))
-        per[m.sender] = (c + 1, s + m.size)
+        for d, k in ((by_sender, m.sender), (by_folder, m.folder)):
+            c, sz = d.get(k, (0, 0))
+            d[k] = (c + 1, sz + m.size)
     f.close()
-    print(f"\nDry run on {src.user} / {src.folder}. Nothing was changed.")
-    for s in senders:
-        c, size = per.get(s, (0, 0))
-        print(f"  {s:40} {c:6} mails  {human(size):>10}")
+    where = "all folders (except Trash, Junk, Drafts)" if src.folder.strip() == "*" else src.folder
+    print(f"\nDry run on {src.user}, {where}. Nothing was changed.")
+    print(f"Looking for: {', '.join(senders)}")
+    print(f"\nTotal: {len(mails)} mails, {human(sum(m.size for m in mails))}")
+    print("\nBy sender address:")
+    for k, (c, sz) in sorted(by_sender.items(), key=lambda x: -x[1][0]):
+        print(f"  {k:45} {c:6} mails  {human(sz):>10}")
+    print("\nBy folder:")
+    for k, (c, sz) in sorted(by_folder.items()):
+        print(f"  {k:45} {c:6} mails  {human(sz):>10}")
     no_id = sum(1 for m in mails if not m.message_id)
     if no_id:
-        print(f"  Note: {no_id} mails have no Message-ID; they can be copied but will never be auto-deleted.")
-    print(f"Details: {path}")
+        print(f"\nNote: {no_id} mails have no Message-ID; they can be copied but will never be auto-deleted.")
+    print(f"\nEvery mail is listed in: {path}")
 
 
 def cmd_copy(src, tgt, senders):
     s = connect(src)
     t = connect(tgt)
-    ensure_folder(t, tgt.folder)
-    mails = matching_mails(s, src.folder, senders)
-    select(t, tgt.folder, readonly=True)
+    mails = matching_mails(s, src, senders)
     f, w, path = open_log("copy")
     copied = skipped = failed = 0
+    current_src = current_tgt = None
     for i, m in enumerate(mails, 1):
+        tf = target_folder(tgt, m.folder)
+        if tf != current_tgt:
+            ensure_folder(t, tf)
+            current_tgt = tf
+        select(t, tf, readonly=True)  # (re)select so newly added mails are searchable
         if target_has(t, m.message_id):
             log(w, "already-on-target", m)
             skipped += 1
             continue
+        if m.folder != current_src:
+            select(s, m.folder, readonly=True)
+            current_src = m.folder
         typ, data = s.uid("FETCH", m.uid, "(FLAGS INTERNALDATE BODY.PEEK[])")
         raw = next((d[1] for d in data if isinstance(d, tuple)), None)
         meta = next((d[0] for d in data if isinstance(d, tuple)), b"")
@@ -270,7 +328,7 @@ def cmd_copy(src, tgt, senders):
             continue
         flags = " ".join(x.decode() for x in imaplib.ParseFlags(meta) if x != b"\\Recent")
         idate = re.search(rb'INTERNALDATE "([^"]+)"', meta)
-        typ, data = t.append(quote(tgt.folder), f"({flags})" if flags else None,
+        typ, data = t.append(quote(tf), f"({flags})" if flags else None,
                              f'"{idate.group(1).decode()}"' if idate else None, raw)
         if typ == "OK":
             log(w, "copied", m)
@@ -280,7 +338,6 @@ def cmd_copy(src, tgt, senders):
             failed += 1
         if i % 25 == 0:
             print(f"  {i}/{len(mails)} done...")
-        select(t, tgt.folder, readonly=True)  # refresh so new mails are searchable
     f.close()
     s.logout()
     t.logout()
@@ -292,12 +349,16 @@ def cmd_copy(src, tgt, senders):
 def verified(src, tgt, senders, command):
     s = connect(src)
     t = connect(tgt)
-    mails = matching_mails(s, src.folder, senders)
-    select(t, tgt.folder, readonly=True)
+    mails = matching_mails(s, src, senders)
     f, w, path = open_log(command)
     ok, missing = [], []
+    current = None
     for m in mails:
-        if target_has(t, m.message_id):
+        tf = target_folder(tgt, m.folder)
+        if tf != current:
+            typ, _ = t.select(quote(tf), readonly=True)
+            current = tf if typ == "OK" else None
+        if current and target_has(t, m.message_id):
             ok.append(m)
             log(w, "verified", m)
         else:
@@ -324,17 +385,21 @@ def cmd_delete(src, tgt, senders):
     if not ok:
         s.logout()
         return
-    answer = input(f"Type YES to delete these {len(ok)} originals from {src.user} / {src.folder}: ")
+    answer = input(f"Type YES to delete these {len(ok)} originals from {src.user}: ")
     if answer.strip() != "YES":
         print("Cancelled. Nothing deleted.")
         s.logout()
         return
-    select(s, src.folder, readonly=False)
-    for part in chunks([m.uid for m in ok], BATCH):
-        typ, data = s.uid("STORE", b",".join(part), "+FLAGS.SILENT", r"(\Deleted)")
-        if typ != "OK":
-            sys.exit(f"Marking for deletion failed: {data}. Nothing was expunged.")
-    s.expunge()
+    folders = sorted({m.folder for m in ok})
+    for folder in folders:
+        select(s, folder, readonly=False)
+        uids = [m.uid for m in ok if m.folder == folder]
+        for part in chunks(uids, BATCH):
+            typ, data = s.uid("STORE", b",".join(part), "+FLAGS.SILENT", r"(\Deleted)")
+            if typ != "OK":
+                sys.exit(f"Marking for deletion failed in {folder}: {data}. Nothing more was expunged.")
+        s.expunge()
+        print(f"  {folder}: deleted {len(uids)}")
     s.logout()
     print(f"Deleted {len(ok)} originals. Log: {path}")
     print("Tip: also empty the Trash folder in Telenet webmail if it is still counted in your quota.")
@@ -346,7 +411,7 @@ COMMANDS = {"test": cmd_test, "list": cmd_list, "copy": cmd_copy, "verify": cmd_
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("command", choices=COMMANDS)
-    p.add_argument("--sender", action="append", help="sender address (repeatable)")
+    p.add_argument("--sender", action="append", help="sender address, or a domain like bol.com for every address of that domain (repeatable)")
     p.add_argument("--config", default=str(HERE / "config.ini"))
     a = p.parse_args()
     src, tgt, senders = load_config(Path(a.config))

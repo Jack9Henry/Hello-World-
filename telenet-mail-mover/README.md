@@ -25,11 +25,16 @@ python mailmover.py verify    # check every mail is on the new mailbox
 python mailmover.py delete    # delete verified originals, after you type YES
 ```
 
-Use `--sender service@paypal.be` to handle one address without editing the config.
+Use `--sender service@paypal.be` to handle one address without editing the config,
+or `--sender bol.com` for every address of a domain.
+
+With `folder = *` the source is searched in every folder except Trash, Junk and
+Drafts, and with `folder = SAME` on the target each mail lands in a folder with
+the same name on the new mailbox.
 
 ## Safety
 
-- Matching is on the exact From address, not a partial match.
+- Matching is on the exact From address or exact domain, not a loose partial match.
 - `copy` skips mails already on the target (by Message-ID), so you can rerun it.
 - `delete` only deletes mails whose Message-ID is found on the target. Mails
   without a Message-ID are never deleted.
