@@ -82,17 +82,33 @@ def connect(acc: Account) -> imaplib.IMAP4_SSL:
     return conn
 
 
+_IP_CACHE: dict[tuple, str] = {}  # host lookups that worked once are reused (Windows DNS hiccups)
+
+
+class CachedIMAP(imaplib.IMAP4_SSL):
+    """IMAP4_SSL that connects to a remembered IP but still checks the certificate for the host name."""
+
+    def _create_socket(self, timeout):
+        import socket
+        key = (self.host, self.port)
+        if key not in _IP_CACHE:
+            _IP_CACHE[key] = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)[0][4][0]
+        sock = socket.create_connection((_IP_CACHE[key], self.port), timeout)
+        return self.ssl_context.wrap_socket(sock, server_hostname=self.host)
+
+
 def _open(acc: Account, pw: str) -> imaplib.IMAP4_SSL:
     import time
-    for attempt in range(1, 4):
+    waits = [5, 15, 30, 60]
+    for attempt in range(len(waits) + 1):
         try:
-            conn = imaplib.IMAP4_SSL(acc.host, acc.port, timeout=30)
+            conn = CachedIMAP(acc.host, acc.port, timeout=60)
             break
         except OSError as e:
-            if attempt == 3:
-                sys.exit(f"Cannot reach {acc.host}:{acc.port} after 3 tries: {e}")
-            print(f"  Cannot reach {acc.host} ({e}); retrying in 5 seconds...")
-            time.sleep(5)
+            if attempt == len(waits):
+                sys.exit(f"Cannot reach {acc.host}:{acc.port} after {attempt + 1} tries: {e}")
+            print(f"  Cannot reach {acc.host} ({e}); retrying in {waits[attempt]} seconds...")
+            time.sleep(waits[attempt])
     try:
         conn.login(acc.user, pw)
     except imaplib.IMAP4.error as e:
