@@ -61,7 +61,12 @@ def load_config(path: Path):
 
 # --------------------------------------------------------------------------- imap helpers
 
+_PASSWORDS: dict[str, str] = {}  # kept in memory only, for reconnecting during this run
+
+
 def connect(acc: Account) -> imaplib.IMAP4_SSL:
+    if acc.user in _PASSWORDS:
+        return _open(acc, _PASSWORDS[acc.user])
     print(f"Password for {acc.user} ({acc.name}):")
     print("  Copy it in Proton Pass, then just press Enter here to read it from the clipboard,")
     pw = getpass.getpass("  or type/paste it (invisible) and press Enter: ")
@@ -72,6 +77,12 @@ def connect(acc: Account) -> imaplib.IMAP4_SSL:
     print(f"  Received a password of {len(pw)} characters.")
     if bad:
         print(f"  Note: removed {len(bad)} control character(s); the paste did not arrive cleanly.")
+    conn = _open(acc, pw)
+    _PASSWORDS[acc.user] = pw
+    return conn
+
+
+def _open(acc: Account, pw: str) -> imaplib.IMAP4_SSL:
     import time
     for attempt in range(1, 4):
         try:
@@ -115,6 +126,8 @@ def select(conn, folder: str, readonly: bool):
 
 
 def ensure_folder(conn, folder: str):
+    if folder.upper() == "INBOX":
+        return
     typ, _ = conn.select(quote(folder), readonly=True)
     if typ != "OK":
         typ, data = conn.create(quote(folder))
@@ -299,49 +312,68 @@ def cmd_list(src, tgt, senders):
     print(f"\nEvery mail is listed in: {path}")
 
 
+DROPPED = (imaplib.IMAP4.abort, OSError)  # connection lost or reset by the server
+
+
+def copy_one(s, t, m: Mail, tf: str) -> str:
+    """Copy one mail. Returns the log result. Raises DROPPED errors to the caller."""
+    ensure_folder(t, tf)
+    select(t, tf, readonly=True)  # (re)select so newly added mails are searchable
+    if target_has(t, m.message_id):
+        return "already-on-target"
+    select(s, m.folder, readonly=True)
+    typ, data = s.uid("FETCH", m.uid, "(FLAGS INTERNALDATE BODY.PEEK[])")
+    raw = next((d[1] for d in data if isinstance(d, tuple)), None)
+    meta = next((d[0] for d in data if isinstance(d, tuple)), b"")
+    if typ != "OK" or raw is None:
+        return "fetch-failed"
+    flags = " ".join(x.decode() for x in imaplib.ParseFlags(meta) if x != b"\\Recent")
+    idate = re.search(rb'INTERNALDATE "([^"]+)"', meta)
+    typ, data = t.append(quote(tf), f"({flags})" if flags else None,
+                         f'"{idate.group(1).decode()}"' if idate else None, raw)
+    return "copied" if typ == "OK" else f"append-failed: {data}"
+
+
+def safe_logout(conn):
+    try:
+        conn.logout()
+    except Exception:
+        pass
+
+
 def cmd_copy(src, tgt, senders):
+    import time
     s = connect(src)
     t = connect(tgt)
     mails = matching_mails(s, src, senders)
     f, w, path = open_log("copy")
-    copied = skipped = failed = 0
-    current_src = current_tgt = None
+    counts = {"copied": 0, "already-on-target": 0, "failed": 0}
     for i, m in enumerate(mails, 1):
         tf = target_folder(tgt, m.folder)
-        if tf != current_tgt:
-            ensure_folder(t, tf)
-            current_tgt = tf
-        select(t, tf, readonly=True)  # (re)select so newly added mails are searchable
-        if target_has(t, m.message_id):
-            log(w, "already-on-target", m)
-            skipped += 1
-            continue
-        if m.folder != current_src:
-            select(s, m.folder, readonly=True)
-            current_src = m.folder
-        typ, data = s.uid("FETCH", m.uid, "(FLAGS INTERNALDATE BODY.PEEK[])")
-        raw = next((d[1] for d in data if isinstance(d, tuple)), None)
-        meta = next((d[0] for d in data if isinstance(d, tuple)), b"")
-        if typ != "OK" or raw is None:
-            log(w, "fetch-failed", m)
-            failed += 1
-            continue
-        flags = " ".join(x.decode() for x in imaplib.ParseFlags(meta) if x != b"\\Recent")
-        idate = re.search(rb'INTERNALDATE "([^"]+)"', meta)
-        typ, data = t.append(quote(tf), f"({flags})" if flags else None,
-                             f'"{idate.group(1).decode()}"' if idate else None, raw)
-        if typ == "OK":
-            log(w, "copied", m)
-            copied += 1
+        for attempt in range(1, 4):
+            try:
+                result = copy_one(s, t, m, tf)
+                break
+            except DROPPED as e:
+                print(f"  Connection lost at mail {i} ({e}). Reconnecting ({attempt}/3)...")
+                safe_logout(s)
+                safe_logout(t)
+                time.sleep(10 * attempt)
+                s = connect(src)
+                t = connect(tgt)
         else:
-            log(w, f"append-failed: {data}", m)
-            failed += 1
+            result = "failed: connection kept dropping"
+        log(w, result, m)
+        f.flush()
+        key = result if result in counts else "failed"
+        counts[key] += 1
         if i % 25 == 0:
             print(f"  {i}/{len(mails)} done...")
     f.close()
-    s.logout()
-    t.logout()
-    print(f"\nCopied {copied}, already there {skipped}, failed {failed}. Originals were NOT touched.")
+    safe_logout(s)
+    safe_logout(t)
+    print(f"\nCopied {counts['copied']}, already there {counts['already-on-target']}, "
+          f"failed {counts['failed']}. Originals were NOT touched.")
     print(f"Details: {path}")
     print("Next step: python mailmover.py verify")
 
