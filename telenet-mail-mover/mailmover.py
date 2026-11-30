@@ -491,8 +491,13 @@ def cmd_top(src, tgt, senders, limit=40):
         else:
             sys.exit("Connection kept dropping. Run top again.")
         total = [0, 0]
-        print(f"  {folder}: {len(uids)} mails...")
-        for part in chunks(uids, 500):
+        print(f"  {folder}: {len(uids)} mails...", flush=True)
+        started = time.time()
+        for n, part in enumerate(chunks(uids, 500), 1):
+            if n % 4 == 0:  # every 2,000 mails
+                done = min(n * 500, len(uids))
+                print(f"    {folder}: {done}/{len(uids)} read, {human(total[1])} so far, "
+                      f"{time.time() - started:.0f} s", flush=True)
             for attempt in range(1, 4):
                 try:
                     typ, data = s.uid("FETCH", b",".join(part), "(RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM)])")
