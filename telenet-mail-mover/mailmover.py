@@ -438,17 +438,28 @@ def cmd_delete(src, tgt, senders):
         print("Cancelled. Nothing deleted.")
         s.logout()
         return
-    folders = sorted({m.folder for m in ok})
-    for folder in folders:
-        select(s, folder, readonly=False)
+    import time
+    safe_logout(s)  # the connection may have gone idle while you read the prompt
+    for folder in sorted({m.folder for m in ok}):
         uids = [m.uid for m in ok if m.folder == folder]
-        for part in chunks(uids, BATCH):
-            typ, data = s.uid("STORE", b",".join(part), "+FLAGS.SILENT", r"(\Deleted)")
-            if typ != "OK":
-                sys.exit(f"Marking for deletion failed in {folder}: {data}. Nothing more was expunged.")
-        s.expunge()
+        for attempt in range(1, 4):
+            try:
+                s = connect(src)  # fresh connection; no password needed again
+                select(s, folder, readonly=False)
+                for part in chunks(uids, BATCH):
+                    typ, data = s.uid("STORE", b",".join(part), "+FLAGS.SILENT", r"(\Deleted)")
+                    if typ != "OK":
+                        sys.exit(f"Marking for deletion failed in {folder}: {data}. Nothing more was expunged.")
+                s.expunge()
+                break
+            except DROPPED as e:
+                if attempt == 3:
+                    sys.exit(f"Connection kept dropping in {folder} ({e}). Run delete again; it is safe to repeat.")
+                print(f"  Connection lost ({e}). Reconnecting ({attempt}/3)...")
+                safe_logout(s)
+                time.sleep(10 * attempt)
         print(f"  {folder}: deleted {len(uids)}")
-    s.logout()
+        safe_logout(s)
     print(f"Deleted {len(ok)} originals. Log: {path}")
     print("Tip: also empty the Trash folder in Telenet webmail if it is still counted in your quota.")
 
