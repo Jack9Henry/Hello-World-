@@ -1,0 +1,36 @@
+# Telenet mail mover
+
+Copies mails from chosen senders (for example PayPal receipts) from a full
+Telenet mailbox to a second Telenet mailbox, checks they arrived, and only
+then deletes the originals to free space.
+
+Needs Python 3.9+ on Windows or Linux. No extra packages.
+
+## Setup (once)
+
+1. Copy `config.example.ini` to `config.ini`.
+2. Fill in the source (`jack@telenet.be`) and the new target address.
+3. Put the sender addresses you want to keep under `[senders]`.
+
+Passwords are never stored. The tool asks for them each run.
+`config.ini` and the `logs/` folder are ignored by git.
+
+## Use (in this order)
+
+```
+python mailmover.py test      # log in to both mailboxes, list folders
+python mailmover.py list      # dry run: count and size per sender, changes nothing
+python mailmover.py copy      # copy to the new mailbox (originals untouched)
+python mailmover.py verify    # check every mail is on the new mailbox
+python mailmover.py delete    # delete verified originals, after you type YES
+```
+
+Use `--sender service@paypal.be` to handle one address without editing the config.
+
+## Safety
+
+- Matching is on the exact From address, not a partial match.
+- `copy` skips mails already on the target (by Message-ID), so you can rerun it.
+- `delete` only deletes mails whose Message-ID is found on the target. Mails
+  without a Message-ID are never deleted.
+- Each run writes a CSV log (semicolon separated, opens in Excel) in `logs/`.

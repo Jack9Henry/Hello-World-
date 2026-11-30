@@ -1,0 +1,328 @@
+"""Copy mails from chosen senders to a second IMAP mailbox, verify, then delete.
+
+Commands (run them in this order):
+    python mailmover.py test     Log in to both mailboxes and list their folders.
+    python mailmover.py list     Dry run: show what would be copied. Changes nothing.
+    python mailmover.py copy     Copy matching mails to the target mailbox.
+    python mailmover.py verify   Check every matching mail exists on the target.
+    python mailmover.py delete   Delete originals that are verified on the target.
+                                 Asks you to type YES first.
+
+Options:
+    --sender ADDRESS   Only handle this sender (overrides config.ini; repeatable).
+    --config FILE      Use another config file (default: config.ini next to this script).
+
+Passwords are asked with getpass and never written anywhere.
+Every run writes a CSV log in the logs/ folder.
+"""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import csv
+import datetime as dt
+import getpass
+import imaplib
+import re
+import sys
+from dataclasses import dataclass
+from email import message_from_bytes, policy
+from email.utils import getaddresses
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+BATCH = 200  # UIDs per FETCH command
+
+
+# --------------------------------------------------------------------------- config
+
+@dataclass
+class Account:
+    name: str
+    host: str
+    port: int
+    user: str
+    folder: str
+
+
+def load_config(path: Path):
+    if not path.exists():
+        sys.exit(f"Config file not found: {path}\nCopy config.example.ini to config.ini and fill it in.")
+    cp = configparser.ConfigParser()
+    cp.read(path, encoding="utf-8")
+    accounts = {}
+    for name in ("source", "target"):
+        s = cp[name]
+        accounts[name] = Account(name, s.get("host"), s.getint("port", 993), s.get("user"), s.get("folder", "INBOX"))
+    senders = [a.strip().lower() for a in cp.get("senders", "addresses", fallback="").splitlines() if a.strip()]
+    return accounts["source"], accounts["target"], senders
+
+
+# --------------------------------------------------------------------------- imap helpers
+
+def connect(acc: Account) -> imaplib.IMAP4_SSL:
+    pw = getpass.getpass(f"Password for {acc.user} ({acc.name}): ")
+    conn = imaplib.IMAP4_SSL(acc.host, acc.port)
+    try:
+        conn.login(acc.user, pw)
+    except imaplib.IMAP4.error as e:
+        sys.exit(f"Login failed for {acc.user}: {e}")
+    return conn
+
+
+def quote(folder: str) -> str:
+    return '"' + folder.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def select(conn, folder: str, readonly: bool):
+    typ, data = conn.select(quote(folder), readonly=readonly)
+    if typ != "OK":
+        sys.exit(f"Cannot open folder {folder!r}: {data}")
+
+
+def ensure_folder(conn, folder: str):
+    typ, _ = conn.select(quote(folder), readonly=True)
+    if typ != "OK":
+        typ, data = conn.create(quote(folder))
+        if typ != "OK":
+            sys.exit(f"Cannot create folder {folder!r}: {data}")
+        print(f"Created folder {folder!r} on target.")
+
+
+def uid_search(conn, *criteria) -> list[bytes]:
+    typ, data = conn.uid("SEARCH", None, *criteria)
+    if typ != "OK":
+        raise RuntimeError(f"SEARCH failed: {data}")
+    return data[0].split() if data and data[0] else []
+
+
+def chunks(seq, n):
+    for i in range(0, len(seq), n):
+        yield seq[i:i + n]
+
+
+@dataclass
+class Mail:
+    uid: bytes
+    sender: str
+    message_id: str
+    date: str
+    subject: str
+    size: int
+
+
+def fetch_headers(conn, uids: list[bytes]) -> list[Mail]:
+    """Fetch From/Message-ID/Date/Subject and size for the given UIDs."""
+    out = []
+    for part in chunks(uids, BATCH):
+        typ, data = conn.uid("FETCH", b",".join(part),
+                             "(RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID DATE SUBJECT)])")
+        if typ != "OK":
+            raise RuntimeError(f"FETCH failed: {data}")
+        for item in data:
+            if not isinstance(item, tuple):
+                continue
+            meta, raw = item
+            uid = re.search(rb"UID (\d+)", meta).group(1)
+            size = int(re.search(rb"RFC822\.SIZE (\d+)", meta).group(1))
+            msg = message_from_bytes(raw, policy=policy.compat32)
+            addrs = [a.lower() for _, a in getaddresses(msg.get_all("From", []))]
+            out.append(Mail(uid, addrs[0] if addrs else "", (msg.get("Message-ID") or "").strip(),
+                            str(msg.get("Date", "")), decode(msg.get("Subject", "")), size))
+    return out
+
+
+def decode(value: str) -> str:
+    from email.header import decode_header, make_header
+    try:
+        return str(make_header(decode_header(value)))
+    except Exception:
+        return str(value)
+
+
+def matching_mails(conn, folder: str, senders: list[str]) -> list[Mail]:
+    """Server-side search by FROM, then exact address check on our side."""
+    select(conn, folder, readonly=True)
+    found: dict[bytes, Mail] = {}
+    for s in senders:
+        uids = uid_search(conn, "FROM", quote(s))
+        for m in fetch_headers(conn, uids):
+            if m.sender == s:  # IMAP FROM is a substring match; keep exact matches only
+                found[m.uid] = m
+    return sorted(found.values(), key=lambda m: int(m.uid))
+
+
+def target_has(conn, message_id: str) -> bool:
+    if not message_id:
+        return False
+    return bool(uid_search(conn, "HEADER", "Message-ID", quote(message_id)))
+
+
+# --------------------------------------------------------------------------- logging
+
+def open_log(command: str):
+    (HERE / "logs").mkdir(exist_ok=True)
+    path = HERE / "logs" / f"{dt.datetime.now():%Y%m%d-%H%M%S}-{command}.csv"
+    f = open(path, "w", newline="", encoding="utf-8-sig")  # utf-8-sig opens cleanly in Excel
+    w = csv.writer(f, delimiter=";")
+    w.writerow(["result", "uid", "sender", "date", "subject", "size_bytes", "message_id"])
+    return f, w, path
+
+
+def log(w, result, m: Mail):
+    w.writerow([result, m.uid.decode(), m.sender, m.date, m.subject, m.size, m.message_id])
+
+
+def human(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
+# --------------------------------------------------------------------------- commands
+
+def cmd_test(src, tgt, senders):
+    for acc in (src, tgt):
+        conn = connect(acc)
+        typ, folders = conn.list()
+        print(f"\n{acc.user}: login OK. Folders:")
+        for f in folders:
+            print("   ", f.decode(errors="replace"))
+        conn.logout()
+
+
+def cmd_list(src, tgt, senders):
+    conn = connect(src)
+    mails = matching_mails(conn, src.folder, senders)
+    conn.logout()
+    f, w, path = open_log("list")
+    per = {}
+    for m in mails:
+        log(w, "would-copy", m)
+        c, s = per.get(m.sender, (0, 0))
+        per[m.sender] = (c + 1, s + m.size)
+    f.close()
+    print(f"\nDry run on {src.user} / {src.folder}. Nothing was changed.")
+    for s in senders:
+        c, size = per.get(s, (0, 0))
+        print(f"  {s:40} {c:6} mails  {human(size):>10}")
+    no_id = sum(1 for m in mails if not m.message_id)
+    if no_id:
+        print(f"  Note: {no_id} mails have no Message-ID; they can be copied but will never be auto-deleted.")
+    print(f"Details: {path}")
+
+
+def cmd_copy(src, tgt, senders):
+    s = connect(src)
+    t = connect(tgt)
+    ensure_folder(t, tgt.folder)
+    mails = matching_mails(s, src.folder, senders)
+    select(t, tgt.folder, readonly=True)
+    f, w, path = open_log("copy")
+    copied = skipped = failed = 0
+    for i, m in enumerate(mails, 1):
+        if target_has(t, m.message_id):
+            log(w, "already-on-target", m)
+            skipped += 1
+            continue
+        typ, data = s.uid("FETCH", m.uid, "(FLAGS INTERNALDATE BODY.PEEK[])")
+        raw = next((d[1] for d in data if isinstance(d, tuple)), None)
+        meta = next((d[0] for d in data if isinstance(d, tuple)), b"")
+        if typ != "OK" or raw is None:
+            log(w, "fetch-failed", m)
+            failed += 1
+            continue
+        flags = " ".join(x.decode() for x in imaplib.ParseFlags(meta) if x != b"\\Recent")
+        idate = re.search(rb'INTERNALDATE "([^"]+)"', meta)
+        typ, data = t.append(quote(tgt.folder), f"({flags})" if flags else None,
+                             f'"{idate.group(1).decode()}"' if idate else None, raw)
+        if typ == "OK":
+            log(w, "copied", m)
+            copied += 1
+        else:
+            log(w, f"append-failed: {data}", m)
+            failed += 1
+        if i % 25 == 0:
+            print(f"  {i}/{len(mails)} done...")
+        select(t, tgt.folder, readonly=True)  # refresh so new mails are searchable
+    f.close()
+    s.logout()
+    t.logout()
+    print(f"\nCopied {copied}, already there {skipped}, failed {failed}. Originals were NOT touched.")
+    print(f"Details: {path}")
+    print("Next step: python mailmover.py verify")
+
+
+def verified(src, tgt, senders, command):
+    s = connect(src)
+    t = connect(tgt)
+    mails = matching_mails(s, src.folder, senders)
+    select(t, tgt.folder, readonly=True)
+    f, w, path = open_log(command)
+    ok, missing = [], []
+    for m in mails:
+        if target_has(t, m.message_id):
+            ok.append(m)
+            log(w, "verified", m)
+        else:
+            missing.append(m)
+            log(w, "NOT-on-target" if m.message_id else "no-message-id", m)
+    f.close()
+    t.logout()
+    return s, ok, missing, path
+
+
+def cmd_verify(src, tgt, senders):
+    s, ok, missing, path = verified(src, tgt, senders, "verify")
+    s.logout()
+    print(f"\nVerified on target: {len(ok)} ({human(sum(m.size for m in ok))}). Not verified: {len(missing)}.")
+    print(f"Details: {path}")
+    if missing:
+        print("Run 'copy' again for the missing ones. Mails without Message-ID are never deleted.")
+
+
+def cmd_delete(src, tgt, senders):
+    s, ok, missing, path = verified(src, tgt, senders, "delete")
+    print(f"\n{len(ok)} mails ({human(sum(m.size for m in ok))}) are verified on {tgt.user}.")
+    print(f"{len(missing)} are not verified and will be kept.")
+    if not ok:
+        s.logout()
+        return
+    answer = input(f"Type YES to delete these {len(ok)} originals from {src.user} / {src.folder}: ")
+    if answer.strip() != "YES":
+        print("Cancelled. Nothing deleted.")
+        s.logout()
+        return
+    select(s, src.folder, readonly=False)
+    for part in chunks([m.uid for m in ok], BATCH):
+        typ, data = s.uid("STORE", b",".join(part), "+FLAGS.SILENT", r"(\Deleted)")
+        if typ != "OK":
+            sys.exit(f"Marking for deletion failed: {data}. Nothing was expunged.")
+    s.expunge()
+    s.logout()
+    print(f"Deleted {len(ok)} originals. Log: {path}")
+    print("Tip: also empty the Trash folder in Telenet webmail if it is still counted in your quota.")
+
+
+COMMANDS = {"test": cmd_test, "list": cmd_list, "copy": cmd_copy, "verify": cmd_verify, "delete": cmd_delete}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("command", choices=COMMANDS)
+    p.add_argument("--sender", action="append", help="sender address (repeatable)")
+    p.add_argument("--config", default=str(HERE / "config.ini"))
+    a = p.parse_args()
+    src, tgt, senders = load_config(Path(a.config))
+    if a.sender:
+        senders = [x.strip().lower() for x in a.sender]
+    if a.command != "test" and not senders:
+        sys.exit("No sender addresses given (config.ini [senders] or --sender).")
+    COMMANDS[a.command](src, tgt, senders)
+
+
+if __name__ == "__main__":
+    main()
