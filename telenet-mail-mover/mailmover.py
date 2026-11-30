@@ -2,6 +2,7 @@
 
 Commands (run them in this order):
     python mailmover.py test     Log in to both mailboxes and list their folders.
+    python mailmover.py top      Report which senders/domains take the most space. Read-only.
     python mailmover.py list     Dry run: show what would be copied. Changes nothing.
     python mailmover.py copy     Copy matching mails to the target mailbox.
     python mailmover.py verify   Check every matching mail exists on the target.
@@ -464,7 +465,83 @@ def cmd_delete(src, tgt, senders):
     print("Tip: also empty the Trash folder in Telenet webmail if it is still counted in your quota.")
 
 
-COMMANDS = {"test": cmd_test, "list": cmd_list, "copy": cmd_copy, "verify": cmd_verify, "delete": cmd_delete}
+def cmd_top(src, tgt, senders, limit=40):
+    """Read-only report: which senders and domains take the most space, across every folder."""
+    import time
+    from collections import defaultdict
+    s = connect(src)
+    typ, data = s.list()
+    folders = []
+    for line in data or []:
+        m = re.match(rb'\((?P<flags>[^)]*)\) (?:"[^"]*"|NIL) (?P<name>.+)$', line or b"")
+        if m and b"\\noselect" not in m.group("flags").lower():
+            name = m.group("name").decode()
+            folders.append(name[1:-1] if name.startswith('"') else name)
+    by_addr = defaultdict(lambda: [0, 0])
+    by_dom = defaultdict(lambda: [0, 0])
+    by_folder = {}
+    for folder in folders:
+        for attempt in range(1, 4):
+            try:
+                select(s, folder, readonly=True)
+                uids = uid_search(s, "ALL")
+                break
+            except DROPPED:
+                safe_logout(s); time.sleep(10 * attempt); s = connect(src)
+        else:
+            sys.exit("Connection kept dropping. Run top again.")
+        total = [0, 0]
+        print(f"  {folder}: {len(uids)} mails...")
+        for part in chunks(uids, 500):
+            for attempt in range(1, 4):
+                try:
+                    typ, data = s.uid("FETCH", b",".join(part), "(RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM)])")
+                    break
+                except DROPPED as e:
+                    print(f"    Connection lost ({e}). Reconnecting ({attempt}/3)...")
+                    safe_logout(s); time.sleep(10 * attempt); s = connect(src)
+                    select(s, folder, readonly=True)
+            else:
+                sys.exit("Connection kept dropping. Run top again.")
+            for item in data:
+                if not isinstance(item, tuple):
+                    continue
+                meta, raw = item
+                sm = re.search(rb"RFC822\.SIZE (\d+)", meta)
+                size = int(sm.group(1)) if sm else 0
+                addrs = [a.lower() for _, a in getaddresses(message_from_bytes(raw).get_all("From", []))]
+                addr = addrs[0] if addrs and addrs[0] else "(no sender)"
+                dom = addr.rpartition("@")[2] or addr
+                for d, k in ((by_addr, addr), (by_dom, dom)):
+                    d[k][0] += 1
+                    d[k][1] += size
+                total[0] += 1
+                total[1] += size
+        by_folder[folder] = total
+    safe_logout(s)
+
+    def show(title, d):
+        print(f"\n{title}")
+        for k, (c, sz) in sorted(d.items(), key=lambda x: -x[1][1])[:limit]:
+            print(f"  {k:50} {c:7} mails  {human(sz):>10}")
+
+    grand = sum(v[1] for v in by_folder.values())
+    print(f"\n{src.user}: {sum(v[0] for v in by_folder.values())} mails, {human(grand)} in total. Nothing was changed.")
+    show("By folder (largest first):", by_folder)
+    show(f"Top {limit} sender domains by size:", by_dom)
+    show(f"Top {limit} sender addresses by size:", by_addr)
+    (HERE / "logs").mkdir(exist_ok=True)
+    path = HERE / "logs" / f"{dt.datetime.now():%Y%m%d-%H%M%S}-top.csv"
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f, delimiter=";")
+        w.writerow(["kind", "name", "mails", "size_bytes", "size_mb"])
+        for kind, d in (("folder", by_folder), ("domain", by_dom), ("address", by_addr)):
+            for k, (c, sz) in sorted(d.items(), key=lambda x: -x[1][1]):
+                w.writerow([kind, k, c, sz, round(sz / 1048576, 1)])
+    print(f"\nFull list (every address and domain, opens in Excel): {path}")
+
+
+COMMANDS = {"test": cmd_test, "top": cmd_top, "list": cmd_list, "copy": cmd_copy, "verify": cmd_verify, "delete": cmd_delete}
 
 
 def main():
@@ -476,7 +553,7 @@ def main():
     src, tgt, senders = load_config(Path(a.config))
     if a.sender:
         senders = [x.strip().lower() for x in a.sender]
-    if a.command != "test" and not senders:
+    if a.command not in ("test", "top") and not senders:
         sys.exit("No sender addresses given (config.ini [senders] or --sender).")
     COMMANDS[a.command](src, tgt, senders)
 

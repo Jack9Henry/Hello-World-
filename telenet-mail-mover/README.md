@@ -19,6 +19,7 @@ Passwords are never stored. The tool asks for them each run.
 
 ```
 python mailmover.py test      # log in to both mailboxes, list folders
+python mailmover.py top       # which senders/domains take the most space (read-only)
 python mailmover.py list      # dry run: count and size per sender, changes nothing
 python mailmover.py copy      # copy to the new mailbox (originals untouched)
 python mailmover.py verify    # check every mail is on the new mailbox
