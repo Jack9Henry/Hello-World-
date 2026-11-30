@@ -41,3 +41,14 @@ the same name on the new mailbox.
 - `delete` only deletes mails whose Message-ID is found on the target. Mails
   without a Message-ID are never deleted.
 - Each run writes a CSV log (semicolon separated, opens in Excel) in `logs/`.
+
+## Automatic weekly sync (Windows Task Scheduler)
+
+1. `python -m pip install keyring`
+2. `python mailmover.py save-passwords` (tests both passwords, then stores them in
+   Windows Credential Manager, never in a file)
+3. Double-click `run_sync.bat` once and check `logs\scheduled-sync.txt`.
+4. Double-click `setup_task.bat` to create the task "Telenet mail sync" (Sundays 10:00).
+
+The automatic run deletes only mails it has verified on the target, without asking YES.
+To stop it, delete "Telenet mail sync" in Task Scheduler.

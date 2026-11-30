@@ -8,6 +8,9 @@ Commands (run them in this order):
     python mailmover.py verify   Check every matching mail exists on the target.
     python mailmover.py sync     copy + verify + delete (asks YES) for all senders in config.ini.
                                  Use it now and then to move newly arrived mails.
+    python mailmover.py save-passwords
+                                 Save both passwords in Windows Credential Manager
+                                 (needed for automatic runs; pip install keyring first).
     python mailmover.py delete   Delete originals that are verified on the target.
                                  Asks you to type YES first.
 
@@ -67,14 +70,40 @@ def load_config(path: Path):
 _PASSWORDS: dict[str, str] = {}  # kept in memory only, for reconnecting during this run
 
 
-def connect(acc: Account) -> imaplib.IMAP4_SSL:
-    if acc.user in _PASSWORDS:
-        return _open(acc, _PASSWORDS[acc.user])
+KEYRING_SERVICE = "telenet-mailmover"
+UNATTENDED = False  # set by --yes: never prompt, never wait for input
+
+
+def stored_password(user: str):
+    """Password saved in Windows Credential Manager by 'save-passwords', or None."""
+    try:
+        import keyring
+        return keyring.get_password(KEYRING_SERVICE, user)
+    except Exception:
+        return None
+
+
+def ask_password(acc: Account) -> str:
     print(f"Password for {acc.user} ({acc.name}):")
     print("  Copy it in Proton Pass, then just press Enter here to read it from the clipboard,")
     pw = getpass.getpass("  or type/paste it (invisible) and press Enter: ")
-    if not pw:
-        pw = read_clipboard()
+    return pw or read_clipboard()
+
+
+def connect(acc: Account) -> imaplib.IMAP4_SSL:
+    if acc.user in _PASSWORDS:
+        return _open(acc, _PASSWORDS[acc.user])
+    pw = stored_password(acc.user)
+    if pw:
+        print(f"Using the saved password for {acc.user} from Windows Credential Manager.")
+    elif UNATTENDED:
+        sys.exit(f"No saved password for {acc.user}. Run: python mailmover.py save-passwords")
+    else:
+        pw = ask_password(acc)
+    return _login(acc, pw)
+
+
+def _login(acc: Account, pw: str) -> imaplib.IMAP4_SSL:
     bad = [c for c in pw if ord(c) < 32]
     pw = "".join(c for c in pw if ord(c) >= 32).strip()
     print(f"  Received a password of {len(pw)} characters.")
@@ -437,7 +466,11 @@ def cmd_delete(src, tgt, senders):
     if not ok:
         s.logout()
         return
-    answer = input(f"Type YES to delete these {len(ok)} originals from {src.user}: ")
+    if UNATTENDED:
+        print(f"--yes given: deleting {len(ok)} verified originals without asking.")
+        answer = "YES"
+    else:
+        answer = input(f"Type YES to delete these {len(ok)} originals from {src.user}: ")
     if answer.strip() != "YES":
         print("Cancelled. Nothing deleted.")
         s.logout()
@@ -555,7 +588,21 @@ def cmd_sync(src, tgt, senders):
     cmd_delete(src, tgt, senders)  # verifies again and asks YES before deleting
 
 
-COMMANDS = {"test": cmd_test, "top": cmd_top, "sync": cmd_sync, "list": cmd_list, "copy": cmd_copy, "verify": cmd_verify, "delete": cmd_delete}
+def cmd_save_passwords(src, tgt, senders):
+    """Store both passwords in Windows Credential Manager, after testing them."""
+    try:
+        import keyring
+    except ImportError:
+        sys.exit("First run: python -m pip install keyring")
+    for acc in (src, tgt):
+        pw = ask_password(acc)
+        conn = _login(acc, pw)  # only save a password that works
+        safe_logout(conn)
+        keyring.set_password(KEYRING_SERVICE, acc.user, "".join(c for c in pw if ord(c) >= 32).strip())
+        print(f"  Saved in Windows Credential Manager as '{KEYRING_SERVICE}' / {acc.user}.")
+
+
+COMMANDS = {"test": cmd_test, "save-passwords": cmd_save_passwords, "top": cmd_top, "sync": cmd_sync, "list": cmd_list, "copy": cmd_copy, "verify": cmd_verify, "delete": cmd_delete}
 
 
 def main():
@@ -563,12 +610,17 @@ def main():
     p.add_argument("command", choices=COMMANDS)
     p.add_argument("--sender", action="append", help="sender address, or a domain like bol.com for every address of that domain (repeatable)")
     p.add_argument("--config", default=str(HERE / "config.ini"))
+    p.add_argument("--yes", action="store_true",
+                   help="unattended (Task Scheduler): use saved passwords, delete verified mails without asking")
     a = p.parse_args()
     src, tgt, senders = load_config(Path(a.config))
     if a.sender:
         senders = [x.strip().lower() for x in a.sender]
-    if a.command not in ("test", "top") and not senders:
+    if a.command not in ("test", "top", "save-passwords") and not senders:
         sys.exit("No sender addresses given (config.ini [senders] or --sender).")
+    global UNATTENDED
+    UNATTENDED = a.yes
+    print(f"=== {dt.datetime.now():%Y-%m-%d %H:%M} mailmover {a.command} ===")
     COMMANDS[a.command](src, tgt, senders)
 
 
