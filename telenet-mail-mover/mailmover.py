@@ -11,6 +11,7 @@ Commands (run them in this order):
     python mailmover.py save-passwords
                                  Save both passwords in Windows Credential Manager
                                  (needed for automatic runs; pip install keyring first).
+    python mailmover.py organize Move mails on the target into one folder per sender-list entry.
     python mailmover.py dedupe   Remove exact duplicate copies on the target mailbox (asks YES).
     python mailmover.py delete   Delete originals that are verified on the target.
                                  Asks you to type YES first.
@@ -53,6 +54,10 @@ class Account:
     folder: str
 
 
+FOLDER_NAMES: dict[str, str] = {}  # sender-list entry -> folder name on the target
+OWN_ADDRESS = ""                   # the source mailbox address (mails sent by you)
+
+
 def load_config(path: Path):
     if not path.exists():
         sys.exit(f"Config file not found: {path}\nCopy config.example.ini to config.ini and fill it in.")
@@ -62,7 +67,15 @@ def load_config(path: Path):
     for name in ("source", "target"):
         s = cp[name]
         accounts[name] = Account(name, s.get("host"), s.getint("port", 993), s.get("user"), s.get("folder", "INBOX"))
-    senders = [a.strip().lower() for a in cp.get("senders", "addresses", fallback="").splitlines() if a.strip()]
+    senders = []
+    for line in cp.get("senders", "addresses", fallback="").splitlines():
+        entry, _, folder = line.partition("=")
+        entry = entry.strip().lower()
+        if entry:
+            senders.append(entry)
+            FOLDER_NAMES[entry] = folder.strip() or entry
+    global OWN_ADDRESS
+    OWN_ADDRESS = accounts["source"].user.lower()
     return accounts["source"], accounts["target"], senders
 
 
@@ -177,6 +190,8 @@ def select(conn, folder: str, readonly: bool):
 def ensure_folder(conn, folder: str):
     if folder.upper() == "INBOX":
         return
+    if "/" in folder:  # create the parent first (BOL.com before BOL.com/Sent)
+        ensure_folder(conn, folder.rsplit("/", 1)[0])
     typ, _ = conn.select(quote(folder), readonly=True)
     if typ != "OK":
         typ, data = conn.create(quote(folder))
@@ -277,9 +292,29 @@ def source_folders(conn, src: Account) -> list[str]:
     return all_folders(conn) if src.folder.strip() == "*" else [src.folder]
 
 
-def target_folder(tgt: Account, source_folder: str) -> str:
-    """SAME keeps the source folder name on the target; anything else is one fixed folder."""
-    return source_folder if tgt.folder.strip().upper() == "SAME" else tgt.folder
+def matched_entry(m: Mail, senders: list[str]):
+    """The sender-list entry this mail belongs to (from it, or sent by you to it)."""
+    for x in senders:
+        if sender_matches(m.sender, x):
+            return x
+    if m.sender == OWN_ADDRESS:
+        for x in senders:
+            if any(sender_matches(r, x) for r in m.recipients):
+                return x
+    return None
+
+
+def target_folder(tgt: Account, m: Mail, senders: list[str]) -> str:
+    """GROUP: one folder per sender-list entry, with your sent mails in <folder>/Sent.
+    SAME: same folder name as on the source. Anything else: that one fixed folder."""
+    mode = tgt.folder.strip().upper()
+    if mode == "GROUP":
+        entry = matched_entry(m, senders)
+        if entry:
+            name = FOLDER_NAMES.get(entry, entry)
+            return f"{name}/Sent" if m.sender == OWN_ADDRESS else name
+        return m.folder
+    return m.folder if mode == "SAME" else tgt.folder
 
 
 def matching_mails(conn, src: Account, senders: list[str]) -> list[Mail]:
@@ -433,7 +468,7 @@ def cmd_copy(src, tgt, senders):
     f, w, path = open_log("copy")
     counts = {"copied": 0, "already-on-target": 0, "failed": 0}
     for i, m in enumerate(mails, 1):
-        tf = target_folder(tgt, m.folder)
+        tf = target_folder(tgt, m, senders)
         for attempt in range(1, 4):
             try:
                 result = copy_one(s, t, m, tf)
@@ -470,7 +505,7 @@ def verified(src, tgt, senders, command):
     ok, missing = [], []
     current = None
     for m in mails:
-        tf = target_folder(tgt, m.folder)
+        tf = target_folder(tgt, m, senders)
         if tf != current:
             typ, _ = t.select(quote(tf), readonly=True)
             current = tf if typ == "OK" else None
@@ -676,7 +711,61 @@ def cmd_dedupe(src, tgt, senders):
     safe_logout(t)
 
 
-COMMANDS = {"test": cmd_test, "dedupe": cmd_dedupe, "save-passwords": cmd_save_passwords, "top": cmd_top, "sync": cmd_sync, "list": cmd_list, "copy": cmd_copy, "verify": cmd_verify, "delete": cmd_delete}
+def cmd_organize(src, tgt, senders):
+    """On the TARGET mailbox: move mails into one folder per sender-list entry (asks YES)."""
+    if tgt.folder.strip().upper() != "GROUP":
+        sys.exit("Set 'folder = GROUP' under [target] in config.ini first.")
+    t = connect(tgt)
+    look = Account("target", tgt.host, tgt.port, OWN_ADDRESS, "*")  # find your sent mails too
+    mails = matching_mails(t, look, senders)
+    moves = {}
+    for m in mails:
+        dest = target_folder(tgt, m, senders)
+        if dest != m.folder:
+            moves.setdefault((m.folder, dest), []).append(m)
+    total = sum(len(v) for v in moves.values())
+    f, w, path = open_log("organize")
+    for (src_f, dest), ms in sorted(moves.items()):
+        for m in ms:
+            log(w, f"move to {dest}", m)
+    f.close()
+    print(f"\n{total} mails on {tgt.user} will be moved into their own folders:")
+    per_dest = {}
+    for (src_f, dest), ms in moves.items():
+        per_dest[dest] = per_dest.get(dest, 0) + len(ms)
+    for dest, c in sorted(per_dest.items()):
+        print(f"  {dest:40} {c:6} mails")
+    print(f"Details: {path}")
+    if not total:
+        safe_logout(t)
+        return
+    if not UNATTENDED and input(f"Type YES to move these {total} mails on {tgt.user}: ").strip() != "YES":
+        print("Cancelled. Nothing moved.")
+        safe_logout(t)
+        return
+    can_move = "MOVE" in getattr(t, "capabilities", ())
+    for (src_f, dest), ms in sorted(moves.items()):
+        ensure_folder(t, dest)
+        select(t, src_f, readonly=False)
+        uids = [m.uid for m in ms]
+        for part in chunks(uids, BATCH):
+            ids = b",".join(part)
+            if can_move:
+                typ, data = t.uid("MOVE", ids, quote(dest))
+            else:
+                typ, data = t.uid("COPY", ids, quote(dest))
+                if typ == "OK":
+                    typ, data = t.uid("STORE", ids, "+FLAGS.SILENT", r"(\Deleted)")
+            if typ != "OK":
+                sys.exit(f"Moving from {src_f} to {dest} failed: {data}. Run organize again.")
+        if not can_move:
+            t.expunge()
+        print(f"  {src_f} -> {dest}: {len(uids)}")
+    safe_logout(t)
+    print("Done. Tip: run 'python mailmover.py dedupe' if a run was interrupted.")
+
+
+COMMANDS = {"test": cmd_test, "organize": cmd_organize, "dedupe": cmd_dedupe, "save-passwords": cmd_save_passwords, "top": cmd_top, "sync": cmd_sync, "list": cmd_list, "copy": cmd_copy, "verify": cmd_verify, "delete": cmd_delete}
 
 
 def main():
