@@ -747,22 +747,34 @@ def cmd_organize(src, tgt, senders):
         safe_logout(t)
         return
     can_move = "MOVE" in getattr(t, "capabilities", ())
+    import time
     for (src_f, dest), ms in sorted(moves.items()):
-        ensure_folder(t, dest)
-        select(t, src_f, readonly=False)
         uids = [m.uid for m in ms]
-        for part in chunks(uids, BATCH):
-            ids = b",".join(part)
-            if can_move:
-                typ, data = t.uid("MOVE", ids, quote(dest))
-            else:
-                typ, data = t.uid("COPY", ids, quote(dest))
-                if typ == "OK":
-                    typ, data = t.uid("STORE", ids, "+FLAGS.SILENT", r"(\Deleted)")
-            if typ != "OK":
-                sys.exit(f"Moving from {src_f} to {dest} failed: {data}. Run organize again.")
-        if not can_move:
-            t.expunge()
+        for attempt in range(1, 4):
+            try:
+                ensure_folder(t, dest)
+                select(t, src_f, readonly=False)
+                for part in chunks(uids, BATCH):
+                    ids = b",".join(part)
+                    if can_move:
+                        typ, data = t.uid("MOVE", ids, quote(dest))
+                    else:
+                        typ, data = t.uid("COPY", ids, quote(dest))
+                        if typ == "OK":
+                            typ, data = t.uid("STORE", ids, "+FLAGS.SILENT", r"(\Deleted)")
+                    if typ != "OK":
+                        sys.exit(f"Moving from {src_f} to {dest} failed: {data}. Run organize again.")
+                if not can_move:
+                    t.expunge()
+                break
+            except DROPPED as e:
+                if attempt == 3:
+                    sys.exit(f"Connection kept dropping ({e}). Run organize again; it continues where it stopped.")
+                print(f"  Connection lost ({e}). Reconnecting ({attempt}/3)...")
+                safe_logout(t)
+                time.sleep(10 * attempt)
+                t = connect(tgt)
+                # mails already moved are no longer in src_f; MOVE of missing UIDs is harmless
         print(f"  {src_f} -> {dest}: {len(uids)}")
     safe_logout(t)
     print("Done. Tip: run 'python mailmover.py dedupe' if a run was interrupted.")
