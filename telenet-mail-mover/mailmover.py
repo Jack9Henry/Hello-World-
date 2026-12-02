@@ -56,6 +56,7 @@ class Account:
 
 FOLDER_NAMES: dict[str, str] = {}  # sender-list entry -> folder name on the target
 OWN_ADDRESS = ""                   # the source mailbox address (mails sent by you)
+SENT_SUBFOLDER = False             # True: your sent mails go to <folder>/Sent instead of <folder>
 
 
 def load_config(path: Path):
@@ -74,8 +75,9 @@ def load_config(path: Path):
         if entry:
             senders.append(entry)
             FOLDER_NAMES[entry] = folder.strip() or entry
-    global OWN_ADDRESS
+    global OWN_ADDRESS, SENT_SUBFOLDER
     OWN_ADDRESS = accounts["source"].user.lower()
+    SENT_SUBFOLDER = cp.getboolean("target", "sent_subfolder", fallback=False)
     return accounts["source"], accounts["target"], senders
 
 
@@ -305,14 +307,15 @@ def matched_entry(m: Mail, senders: list[str]):
 
 
 def target_folder(tgt: Account, m: Mail, senders: list[str]) -> str:
-    """GROUP: one folder per sender-list entry, with your sent mails in <folder>/Sent.
+    """GROUP: one folder per sender-list entry; your sent mails go in the same folder
+    (or in <folder>/Sent when sent_subfolder = yes).
     SAME: same folder name as on the source. Anything else: that one fixed folder."""
     mode = tgt.folder.strip().upper()
     if mode == "GROUP":
         entry = matched_entry(m, senders)
         if entry:
             name = FOLDER_NAMES.get(entry, entry)
-            return f"{name}/Sent" if m.sender == OWN_ADDRESS else name
+            return f"{name}/Sent" if (SENT_SUBFOLDER and m.sender == OWN_ADDRESS) else name
         return m.folder
     return m.folder if mode == "SAME" else tgt.folder
 
